@@ -105,7 +105,7 @@ class Market:
         expected = (
             status
             if status is not None
-            else (201 if action in ("draft", "reserve") else 200)
+            else (201 if action in ("draft", "reserve", "offer") else 200)
         )
         assert response.status_code == expected, response.text
         return response.json()
