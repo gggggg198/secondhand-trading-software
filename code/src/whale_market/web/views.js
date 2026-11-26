@@ -7,8 +7,10 @@ export const RESERVATION = {
   CANCELLED: "已取消", REJECTED: "已拒绝", EXPIRED: "已过期",
 };
 export const ACTION = {
+  demo_import: "导入模拟商品",
   draft: "保存草稿", edit: "保存修改", submit: "提交审核", withdraw: "撤回审核",
   approve: "审核通过", reject_review: "驳回审核", offline: "下架商品", reserve: "提交预约",
+  offer: "提交还价", accept_offer: "接受还价并成交",
   accept: "接受预约", reject_reservation: "拒绝预约", cancel: "取消预约",
   complete: "确认交付", ban: "封禁商品", mark_violation: "追加违规标记",
   expire: "到期释放", read_delivery: "查看交付信息", grant_admin: "授予管理权限",
@@ -18,6 +20,9 @@ const CATEGORIES = ["书籍", "电子产品", "生活用品", "运动用品", "�
 const CONDITIONS = ["全新", "九成新", "八成新", "七成新", "有明显使用痕迹"];
 const OUTCOME = { SUCCESS: "成功", FAILURE: "失败", ACCESS: "访问" };
 const KIND = { product: "商品", reservation: "预约", review: "审核提交", account: "账号" };
+const OFFER_STATUS = {
+  PENDING: "待卖家接受", REJECTED: "已拒绝", CANCELLED: "已撤销", EXPIRED: "已过期", COMPLETED: "还价成交",
+};
 const BRAND = "小蓝鲸二手集市";
 const LOGO = "/static/assets/blue-whale.png";
 const EDITABLE = ["DRAFT", "REJECTED", "OFFLINE"];
@@ -61,17 +66,19 @@ const field = (label, html, hint = "") => `<label class="field"><span>${esc(labe
   ${hint ? `<small>${esc(hint)}</small>` : ""}</label>`;
 const errorBox = '<div class="error" data-error role="alert" tabindex="-1" hidden></div>';
 const heading = (title, action = "") => `<div class="heading"><h1>${esc(title)}</h1>${action}</div>`;
-const crumb = (path, title) => `<a href="#${esc(path)}" class="crumb">‹ ${esc(title)}</a>`;
+const crumb = (path, title) => `<a href="#${esc(path)}" class="crumb"><span aria-hidden="true">‹</span> ${esc(title)}</a>`;
 const message = (title, text, tone = "") => `<div class="notice ${tone}"><strong>${esc(title)}</strong>${esc(text)}</div>`;
 const pairs = (entries) => `<dl class="kv">${entries.map(([key, value]) =>
   `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join("")}</dl>`;
 const empty = (title, action = "") => `<section class="empty"><h2>${esc(title)}</h2>${action}</section>`;
 
-function select(name, choices, value, blank) {
+function selectField(label, name, choices, value, blank) {
   const items = Array.isArray(choices) ? choices.map((item) => [item, item]) : Object.entries(choices);
-  return `<select name="${esc(name)}">${blank ? `<option value="">${esc(blank)}</option>` : ""}
+  const id = "select-" + esc(name);
+  return `<div class="field"><label for="${id}">${esc(label)}</label>
+    <select id="${id}" name="${esc(name)}">${blank ? `<option value="">${esc(blank)}</option>` : ""}
     ${items.map(([key, label]) => `<option value="${esc(key)}"${key === value ? " selected" : ""}>${esc(label)}</option>`).join("")}
-  </select>`;
+  </select></div>`;
 }
 
 function status(status, type = "product") {
@@ -79,7 +86,8 @@ function status(status, type = "product") {
     PENDING: "warn", PUBLISHED: "good", RESERVED: "warn", CONFIRMED: "info",
     COMPLETED: "good", SOLD: "accent", BANNED: "danger", REJECTED: "danger",
   };
-  const name = (type === "product" ? PRODUCT : RESERVATION)[status] || status;
+  const names = type === "product" ? PRODUCT : type === "offer" ? OFFER_STATUS : RESERVATION;
+  const name = names[status] || status;
   return `<span class="chip ${tones[status] || ""}">${esc(name)}</span>`;
 }
 
@@ -92,6 +100,7 @@ function photo(id, alt, style = "cover") {
 
 function pageFooter(model, route) {
   const pages = Math.max(1, Math.ceil(model.total / model.page_size));
+  if (route.name === "market" && pages === 1 && model.page === 1) return "";
   const pageLink = (number) => pathWith(route.path, { ...route.params, page: number });
   return `<div class="pagination"><small>第 ${model.page} / ${pages} 页 · 共 ${model.total} 条</small>
     <div class="actions">
@@ -125,6 +134,7 @@ export function frame(actor, route, content, recovery) {
       ${navLink("favorites", "我的收藏", route.name === "favorites")}
       ${actor ? navLink("sell", "我的商品", ["sell", "edit", "manage", "audit", "stats"].includes(route.name)) : ""}
       ${actor ? navLink("bookings", "我的预约", ["bookings", "booking"].includes(route.name)) : ""}
+      ${actor ? navLink("messages", "消息", ["messages", "chat"].includes(route.name)) : ""}
       ${actor?.is_admin ? navLink("review", "管理端", isAdminRoute) : ""}
     </nav>
     <div class="account">${actor
@@ -152,17 +162,34 @@ function favoriteButton(product, actor) {
   const saved = Boolean(product.is_favorite);
   const label = saved ? "取消收藏" : "收藏";
   return `<button type="button" class="favorite-button" data-favorite="${product.id}" aria-pressed="${saved}"
-    aria-label="${label} ${esc(titleOf(product))}" title="${label}"><span aria-hidden="true">${saved ? "♥" : "♡"}</span></button>`;
+    aria-label="${label} ${esc(titleOf(product))}" title="${label}"><span class="heart" aria-hidden="true">${saved ? "♥" : "♡"}</span></button>`;
+}
+
+function productGallery(product, path = "") {
+  const ids = product.image_ids;
+  const title = titleOf(product);
+  const image = photo(ids[0], title + " · 第 1 张", path ? "cover" : "cover detail-photo");
+  const media = path ? `<a href="#${esc(path)}" aria-label="查看 ${esc(title)} 的详情">${image}</a>` : image;
+  const controls = ids.length > 1 ? `
+    <button class="gallery-step previous" type="button" data-gallery-step="-1" aria-label="上一张图片">‹</button>
+    <button class="gallery-step next" type="button" data-gallery-step="1" aria-label="下一张图片">›</button>
+    <span class="gallery-count" data-gallery-count aria-live="polite">1 / ${ids.length}</span>` : "";
+  const thumbnails = !path && ids.length > 1 ? `<div class="gallery" aria-label="商品缩略图">${ids.map((id, index) =>
+    `<button type="button" class="thumb" data-gallery-index="${index}" aria-label="查看第 ${index + 1} 张图片"
+      aria-pressed="${index === 0}">${photo(id, "")}</button>`).join("")}</div>` : "";
+  return `<div class="${path ? "card-media" : "product-gallery"}"
+    data-gallery="${esc(JSON.stringify(ids))}" data-gallery-title="${esc(title)}" data-current-photo="0">
+    <div class="gallery-stage" data-main-photo>${media}${controls}</div>${thumbnails}</div>`;
 }
 
 function productCard(product, actor, back = "") {
   const path = pathWith("product/" + product.id, { from: back });
   return `<article class="product-card">
+    ${productGallery(product, path)}
     <a class="card-link" href="#${esc(path)}">
-      <div class="card-media">${photo(product.image_ids[0], "")}</div>
       <div class="card-body">
         ${productTags(product)}<h3>${esc(titleOf(product))}</h3>
-        <p class="card-description">${esc(product.description)}</p>
+        <p class="card-description">${esc(product.summary || product.description)}</p>
         <small class="card-seller">卖家 · ${esc(product.seller_name)}</small>
         <div class="card-bottom"><span class="price">${money(product.price)}</span>
           <span class="interest">关注量 <b>${product.followers}</b></span></div>
@@ -171,21 +198,49 @@ function productCard(product, actor, back = "") {
   </article>`;
 }
 
+function creditDetails(credit) {
+  const percentage = (rate, fallback) => rate == null ? fallback : `${(rate * 100).toFixed(1)}%`;
+  const confidence = credit.confidence_score == null ? "待评估" : `${credit.confidence_score} / 100`;
+  return `<dl class="credit-metrics">
+    <div><dt>置信度</dt><dd>${esc(confidence)}</dd></div>
+    <div><dt>已成交</dt><dd>${esc(credit.completed_sales)} 笔</dd></div>
+    <div><dt>成交率</dt><dd>${esc(percentage(credit.completion_rate, "待评估"))}</dd></div>
+    <div><dt>好评率</dt><dd>${esc(percentage(credit.positive_feedback_rate, "暂无评价"))}</dd></div>
+  </dl>`;
+}
+
+export function sellerView(profile, actor, route) {
+  const products = profile.products;
+  return `${crumb("market", "返回集市")}<section class="panel seller-profile">
+    <div class="seller-identity"><span class="seller-avatar" aria-hidden="true">${esc(profile.username[0].toUpperCase())}</span>
+      <div><p class="muted">卖家主页</p><h1>${esc(profile.username)}</h1></div></div>
+    <h2>卖家信用</h2>${creditDetails(profile.credit)}
+    </section>
+    <div class="section-heading"><h2>在售商品</h2><span class="muted">共 ${products.total} 件</span></div>
+    ${products.items.length ? `<div class="cards">${products.items.map((p) => productCard(p, actor, "seller")).join("")}</div>`
+      : empty("暂无在售商品")}
+    ${products.total > products.page_size || products.page > 1 ? pageFooter(products, route) : ""}`;
+}
+
 export function marketView(model, actor, route) {
   const p = route.params;
-  return `<section class="hero"><div class="hero-copy"><h1>${BRAND}</h1><p>挑选校园闲置，预约后和同学见面交付。</p></div>
-    <div class="hero-mark" aria-hidden="true"><img src="${LOGO}" alt=""></div></section>
-    <form class="panel filters" data-filter="market">
-      ${field("关键词", input("q", p.q, 'maxlength="60" placeholder="搜索商品"'))}
-      ${field("分类", select("category", CATEGORIES, p.category, "全部分类"))}
+  const filtered = Boolean(p.q || p.category || p.minimum || p.maximum || Number(p.page) > 1);
+  return `<section class="hero"><div class="hero-copy"><h1>校园二手集市</h1>
+    <p>挑选校园闲置，和同学预约面交。</p>
+    <a class="btn hero-action" href="#edit/new"><span aria-hidden="true">＋</span>发布商品</a>
+    </div></section>
+    <form class="panel filters market-filters" data-filter="market">
+      ${field("关键词", `<span class="search-box">${input("q", p.q, 'type="search" maxlength="60" placeholder="名称或描述"')}</span>`)}
+      ${selectField("分类", "category", CATEGORIES, p.category, "全部分类")}
       ${field("最低价（元）", input("minimum", p.minimum, 'inputmode="decimal" placeholder="不限"'))}
       ${field("最高价（元）", input("maximum", p.maximum, 'inputmode="decimal" placeholder="不限"'))}
-      <div class="actions">${link("market", "重置")}${button("筛选商品")}</div>${errorBox}
+      <div class="actions">${link("market", "重置", "ghost")}${button("筛选商品")}</div>${errorBox}
     </form>
     <div class="section-heading"><h2>可预约商品</h2><span class="muted">共 ${model.total} 件</span></div>
     ${model.items.length
       ? `<div class="cards">${model.items.map((product) => productCard(product, actor)).join("")}</div>`
-      : empty("没有匹配的商品", link("market", "查看全部商品"))}
+      : filtered ? empty("没有匹配的商品", link("market", "查看全部商品"))
+        : empty("暂时没有可预约商品", "<p>商品通过审核后会出现在这里。</p>")}
     ${pageFooter(model, route)}`;
 }
 
@@ -205,37 +260,61 @@ export function publicProduct(product, actor, route) {
   const next = "book/" + product.id;
   const action = self ? link("manage/" + product.id, "管理我的商品")
     : actor ? link(next, "预约商品", "") : link(pathWith("login", { next }), "登录后预约", "");
-  const back = route.params.from === "favorites" ? "favorites" : "market";
-  return `${crumb(back, back === "favorites" ? "返回我的收藏" : "返回集市")}<div class="split">
-    <section class="panel">
-      <div data-main-photo>${photo(product.image_ids[0], titleOf(product), "cover detail-photo")}</div>
-      ${product.image_ids.length > 1 ? `<div class="gallery" aria-label="商品图片">${product.image_ids.map((id, index) =>
-        `<button type="button" class="thumb" data-photo="${id}" aria-label="查看第 ${index + 1} 张图片"
-          aria-pressed="${index === 0}">${photo(id, "")}</button>`).join("")}</div>` : ""}
-      <h2>商品描述</h2><p class="desc">${esc(product.description)}</p>
-    </section><section class="panel detail-copy">
-      ${status(product.status)}<h1>${esc(titleOf(product))}</h1>
-      <div class="detail-meta"><p class="price large">${money(product.price)}</p><span>关注量 ${product.followers}</span></div>
-      ${productTags(product)}${pairs([["商品编号", product.id], ["卖家", product.seller_name]])}
-      <div class="actions">${available ? action + favoriteButton(product, actor) : link(back, "查看其他商品")}</div>
-    </section></div>`;
+  const sellerPath = "seller/" + product.seller_id;
+  const [back, backText] = route.params.from === "favorites" ? ["favorites", "返回我的收藏"]
+    : route.params.from === "seller" ? [sellerPath, "返回卖家主页"] : ["market", "返回集市"];
+  const contact = !self && available
+    ? actor ? button("联系卖家", "secondary", `type="button" data-contact="${product.id}"`)
+      : link(pathWith("login", { next: route.full }), "登录后联系卖家")
+    : "";
+  return `${crumb(back, backText)}<div class="split product-detail">
+    <section class="panel product-story" aria-label="商品图片">${productGallery(product)}</section>
+    <div class="detail-sections">
+      <section class="panel detail-copy">
+        ${status(product.status)}<h1>${esc(titleOf(product))}</h1>
+        <div class="detail-meta"><p class="price large">${money(product.price)}</p><span>关注量 ${product.followers}</span></div>
+        ${productTags(product)}
+        ${product.summary ? `<p class="desc">${esc(product.summary)}</p>` : ""}
+        <small>商品编号 ${product.id} · 发布于 ${esc(stamp(product.published_at))}</small>
+        <div class="actions">${available || self ? action + contact + (available ? favoriteButton(product, actor) : "") : link(back, "查看其他商品")}</div>
+      </section>
+      <section class="panel seller-credit">
+        <div class="panel-heading"><h2>卖家信用</h2>${link(sellerPath, "查看卖家主页", "secondary small")}</div>
+        <p class="seller-name">${esc(product.seller_name)}</p>${creditDetails(product.seller_credit)}
+      </section>
+      <section class="panel product-description">
+        <h2>商品详情</h2><p class="desc">${esc(product.description || "卖家暂未补充详情。")}</p>
+        ${detailPhotos(product.detail_image_ids)}
+      </section>
+    </div></div>`;
+}
+
+function detailPhotos(ids = []) {
+  return ids.length ? `<div class="detail-evidence"><h3>详情与凭证图片</h3>
+    <div class="evidence-grid">${ids.map((id, index) =>
+      `<a href="/api/images/${encodeURIComponent(id)}" target="_blank" rel="noopener">${photo(id, "查看详情大图 " + (index + 1))}</a>`).join("")}</div>
+    </div>` : "";
 }
 
 export function authView(register, next = "") {
   const title = register ? "注册账号" : "登录";
   const other = pathWith(register ? "login" : "register", { next });
-  return `<section class="panel auth-form">
+  return `<section class="auth-layout"><div class="auth-art" aria-hidden="true"></div><div class="auth-form">
     ${heading(title)}<form class="form-stack" data-form="${register ? "register" : "login"}" data-next="${esc(next)}">
       ${field("用户名", input("username", "", 'required autocomplete="username" pattern="[A-Za-z0-9_]{4,20}" maxlength="20"'), register ? "4 至 20 位字母、数字或下划线" : "")}
       ${field("密码", input("password", "", `type="password" required minlength="10" maxlength="64" autocomplete="${register ? "new-password" : "current-password"}"`))}
       ${register ? field("确认密码", input("confirm", "", 'type="password" required minlength="10" maxlength="64" autocomplete="new-password"')) : ""}
-      ${errorBox}<div class="actions">${button(title)}${link(other, register ? "已有账号，去登录" : "注册新账号")}</div>
-    </form></section>`;
+      ${errorBox}<div class="auth-actions">${button(title)}${link(other, register ? "已有账号，去登录" : "注册新账号", "ghost")}</div>
+    </form></div></section>`;
 }
 
 function commandButton(action, payload, text = ACTION[action], style = "secondary", needsReason = false) {
   return button(text, style, `type="button" data-command="${esc(JSON.stringify({ action, ...payload }))}"
     ${needsReason ? "data-requires-reason" : ""}`);
+}
+
+function deleteConversationButton(id) {
+  return commandButton("delete_conversation", { conversationId: id }, "删除会话", "secondary small chat-delete");
 }
 
 export function productList(model, route, admin = false) {
@@ -250,7 +329,7 @@ export function productList(model, route, admin = false) {
   </tr>`);
   const filters = `<form class="panel filters" data-filter="${route.name}">
     ${field("关键词", input("q", route.params.q, 'maxlength="60"'))}
-    ${reviewQueue ? "" : field("商品状态", select("state", PRODUCT, route.params.state, "全部状态"))}
+    ${reviewQueue ? "" : selectField("商品状态", "state", PRODUCT, route.params.state, "全部状态")}
     <div class="actions">${button("查询")}</div>${errorBox}
   </form>`;
   const headers = ["商品", ...(admin ? ["卖家"] : []), "状态", "价格", "发布时间", "操作"];
@@ -271,18 +350,24 @@ export function editView(product) {
     return desk(false, "sell", empty("当前状态不能编辑", link("manage/" + product.id, "返回商品")));
   }
   const images = product?.image_ids || [];
+  const detailImages = product?.detail_image_ids || [];
   return desk(false, "sell", heading(current ? "编辑商品" : "发布商品") + `<section class="panel">
     <form class="form-stack" data-form="edit" data-id="${product?.id || ""}"
-      data-version="${product?.version || ""}" data-images="${esc(JSON.stringify(images))}">
+      data-version="${product?.version || ""}" data-images="${esc(JSON.stringify(images))}"
+      data-detail-images="${esc(JSON.stringify(detailImages))}">
       ${field("标题", input("title", product?.title, 'maxlength="60"'))}
-      ${field("描述", `<textarea name="description" maxlength="2000" rows="5">${esc(product?.description)}</textarea>`)}
+      ${field("简要描述", input("summary", product?.summary, 'maxlength="160"'), "可选，显示在商品概览和集市卡片")}
+      ${field("商品详情描述", `<textarea name="description" maxlength="2000" rows="5">${esc(product?.description)}</textarea>`)}
       <div class="form-grid">
-        ${field("分类", select("category", CATEGORIES, product?.category, "请选择"))}
-        ${field("成色", select("condition", CONDITIONS, product?.condition, "请选择"))}
+        ${selectField("分类", "category", CATEGORIES, product?.category, "请选择")}
+        ${selectField("成色", "condition", CONDITIONS, product?.condition, "请选择")}
         ${field("价格（元）", input("price", product?.price ?? "", 'inputmode="decimal"'))}
       </div>
-      ${field("商品图片", '<input type="file" name="photos" accept="image/png,image/jpeg" multiple>', "最多 5 张，每张不超过 5 MiB")}
-      <div class="edit-photos" data-photos>${photosView(images)}</div>
+      ${field("商品图片", '<input type="file" name="photos" accept="image/png,image/jpeg" multiple>', "最多 5 张，第一张为封面，每张不超过 5 MiB")}
+      <div class="edit-photos" data-photos="photos">${photosView(images)}</div>
+      ${field("详情与凭证图片", '<input type="file" name="detail_photos" accept="image/png,image/jpeg" multiple>',
+        "最多 5 张，可添加证书或保修单照片。上传前请遮盖姓名、地址等个人信息。")}
+      <div class="edit-photos" data-photos="detail_photos">${photosView(detailImages)}</div>
       ${errorBox}<div class="actions">${button(current ? "保存修改" : "保存草稿")}${link("sell", "返回")}</div>
     </form></section>`);
 }
@@ -317,10 +402,12 @@ export function managedProduct(product, actor, route) {
         ["分类", currentContent.category], ["成色", currentContent.condition],
         ["价格", currentContent.price == null ? "—" : "¥" + currentContent.price],
         ["发布时间", stamp(product.published_at)], ["本次送审编号", review?.id ?? "—"]])}
+      ${currentContent.summary ? `<div><h3>简要描述</h3><p class="desc">${esc(currentContent.summary)}</p></div>` : ""}
       <p class="desc">${esc(currentContent.description)}</p>
       ${currentContent.image_ids.length
         ? `<div class="gallery">${currentContent.image_ids.map((id) => photo(id, "商品图片")).join("")}</div>`
         : ""}
+      ${detailPhotos(currentContent.detail_image_ids)}
       ${review?.reason ? message("审核处理原因", review.reason) : ""}
       ${product.ban_reason ? message("封禁原因", product.ban_reason, "danger") : ""}
       ${(product.violations || []).map((entry) => message("违规记录 · " + stamp(entry.recorded_at), entry.reason, "warn")).join("")}
@@ -345,15 +432,114 @@ export function bookView(product, actor) {
     </form></section></div>`;
 }
 
+export function inboxThreads(model, actor, route) {
+  const rows = model.items.map((chat) => {
+    const other = chat.buyer_id === actor.id ? chat.seller_name : chat.buyer_name;
+    const preview = chat.last_message || OFFER_STATUS[chat.last_offer_status] || "会话已建立";
+    return `<li><a class="thread-link" href="#chat/${chat.id}">
+      <div><strong>${esc(other)}</strong><span class="muted"> · ${esc(chat.product_title)}</span>
+        <p>${esc(preview)}</p></div>
+      <small>${esc(stamp(chat.activity_at))}</small></a>
+      ${deleteConversationButton(chat.id)}</li>`;
+  });
+  return rows.length
+    ? `<ul class="panel threads">${rows.join("")}</ul>${model.total > model.page_size || model.page > 1 ? pageFooter(model, route) : ""}`
+    : empty("暂无消息", link("market", "去逛集市", ""));
+}
+
+export function inboxView(model, actor, route) {
+  return heading("消息") + `<div data-inbox>${inboxThreads(model, actor, route)}</div>`;
+}
+
+export function chatHistory(model, actor) {
+  const history = model.history;
+  const rows = [...history.items].reverse().map((entry) => {
+    const mine = entry.sender_id === actor.id;
+    const speaker = mine ? "你" : entry.sender_id === model.buyer_id ? model.buyer_name : model.seller_name;
+    const contents = entry.kind === "offer"
+      ? `<div class="chat-quote"><strong>还价 ${money(entry.price)}</strong>${status(entry.status, "offer")}</div>
+        ${entry.body ? `<p>${esc(entry.body)}</p>` : ""}`
+      : `<p>${esc(entry.body)}</p>`;
+    return `<li class="chat-event ${mine ? "mine" : ""}">
+      <div class="chat-meta"><strong>${esc(speaker)}</strong><small>${esc(stamp(entry.created_at))}</small></div>
+      <div class="chat-bubble ${entry.kind === "offer" ? "offer-bubble" : ""}">${contents}</div></li>`;
+  });
+  return `
+    ${history.page * history.page_size < history.total
+      ? link(pathWith("chat/" + model.id, { page: history.page + 1 }), "查看更早消息", "secondary small") : ""}
+    ${rows.length ? `<ol class="chat-events">${rows.join("")}</ol>` : '<p class="chat-empty muted">暂无消息。可以先向对方确认商品情况。</p>'}
+    ${history.page > 1 ? link(pathWith("chat/" + model.id, { page: history.page - 1 }), "查看较新消息", "secondary small") : ""}`;
+}
+
+export function chatTerms(model, actor) {
+  const offer = model.latest_offer;
+  const mine = model.buyer_id === actor.id;
+  const productLink = model.product_status === "PUBLISHED" || !mine
+    ? link("product/" + model.product_id, "查看商品", "secondary small") : "";
+  let controls = "";
+  if (offer?.status === "PENDING") {
+    const payload = { product_id: model.product_id, version: model.product_version, reservation_id: offer.id };
+    controls = mine ? commandButton("cancel", payload, "撤回还价")
+      : commandButton("accept_offer", payload, ACTION.accept_offer, "") + commandButton("reject_reservation", payload, "拒绝还价");
+  }
+  return `<div class="panel-heading"><h2>还价与预约</h2>${productLink}</div>
+    <div class="detail-meta"><p class="muted">挂牌价 <strong>${money(model.price)}</strong></p>${status(model.product_status)}</div>
+    ${offer ? `<div class="chat-offer">
+      <div class="panel-heading"><strong>最新还价 <span class="price">${money(offer.price)}</span></strong>${status(offer.status, "offer")}</div>
+      ${pairs([["面交地点", offer.location], ["面交时间", stamp(offer.meeting_at)],
+        ...(offer.status === "PENDING" ? [["接受截止", stamp(offer.deadline)]] : [])])}
+      ${offer.reason ? `<p class="muted">${esc(offer.reason)}</p>` : ""}
+      <div class="actions">${controls}${link("booking/" + offer.id, "查看预约记录", "secondary small")}</div>
+      </div>` : '<p class="muted">暂无还价记录。</p>'}`;
+}
+
+export function canMakeOffer(model) {
+  return model.product_status === "PUBLISHED" || model.latest_offer?.status === "PENDING";
+}
+
+function offerForm(model) {
+  const offer = model.latest_offer;
+  const enabled = canMakeOffer(model);
+  const label = offer?.status === "PENDING" ? "修改还价" : "提交还价";
+  return `<form class="form-stack offer-form" data-form="offer" data-id="${model.product_id}"
+      data-conversation="${model.id}" data-version="${model.product_version}" data-can-offer="${enabled}" ${enabled ? "" : "hidden"}>
+    ${field("还价金额（元）", input("offer_price", offer?.status === "PENDING" ? offer.price : "",
+      'required inputmode="decimal" placeholder="不高于挂牌价"'))}
+    ${field("校园公共交付地点", input("location", offer?.location, 'required minlength="2" maxlength="100"'))}
+    ${field("交付时间（北京时间）", input("meeting_at", offer?.status === "PENDING"
+      ? beijingInput(Date.parse(offer.meeting_at)) : beijingInput(Date.now() + 86400000), 'type="datetime-local" required'))}
+    ${errorBox}${button(label, "", enabled ? "" : "disabled")}
+    <small>还价会预约这件商品。卖家接受后按报价成交。</small>
+  </form>`;
+}
+
+export function chatView(model, actor) {
+  const other = model.buyer_id === actor.id ? model.seller_name : model.buyer_name;
+  return `${crumb("messages", "返回消息列表")}
+    <div class="heading chat-heading"><div><h1>与 ${esc(other)} 的聊天</h1><p>${esc(model.product_title)}</p></div>
+      ${deleteConversationButton(model.id)}</div>
+    <div class="split chat-layout" data-chat-thread="${model.id}" data-chat-page="${model.history.page}">
+      <section class="panel chat-panel" aria-label="会话记录">
+        <div class="chat-history" data-chat-history>${chatHistory(model, actor)}</div>
+        <form class="form-stack chat-compose" data-form="message" data-conversation="${model.id}">
+          ${field("消息", '<textarea name="body" maxlength="1000" rows="2" required placeholder="确认商品情况、价格或面交方式"></textarea>')}
+          ${errorBox}<div class="actions end">${button("发送消息")}</div>
+        </form>
+      </section>
+      <section class="panel chat-sidebar"><div class="stack" data-chat-terms>${chatTerms(model, actor)}</div>
+        ${model.buyer_id === actor.id ? offerForm(model) : ""}</section>
+    </div>`;
+}
+
 export function bookingList(model, route, admin = false) {
   const scope = admin ? "all" : (route.params.scope === "sell" ? "sell" : "buy");
   const rows = model.items.map((row) => `<tr><td><a href="#booking/${row.id}">${esc(row.product_title)}</a>
-    <small>预约编号 ${row.id}</small></td><td>${status(row.status, "booking")}</td>
+    <small>预约编号 ${row.id}</small></td><td>${status(row.status, row.negotiated ? "offer" : "booking")}</td>
     <td>${esc(row.buyer_name)}</td><td>${esc(row.seller_name)}</td><td>${stamp(row.created_at)}</td>
     <td>${link("booking/" + row.id, "查看", "secondary small")}</td></tr>`);
   const filters = `<form class="panel filters" data-filter="${route.name}">
-    ${scope === "all" ? "" : field("预约方向", select("scope", { buy: "我发起的", sell: "我收到的" }, scope))}
-    ${field("预约状态", select("status", RESERVATION, route.params.status, "全部状态"))}
+    ${scope === "all" ? "" : selectField("预约方向", "scope", { buy: "我发起的", sell: "我收到的" }, scope)}
+    ${selectField("预约状态", "status", RESERVATION, route.params.status, "全部状态")}
     <div class="actions">${button("查询")}</div>${errorBox}
   </form>`;
   const content = heading(admin ? "平台预约" : "我的预约") + filters
@@ -369,23 +555,26 @@ export function bookingView(record, actor) {
   const payload = { product_id: record.product_id, reservation_id: record.id, version: record.product_version };
   let controls = "";
   if (record.status === "PENDING" && seller) {
-    controls += commandButton("accept", payload, ACTION.accept, "") + commandButton("reject_reservation", payload);
+    const accept = record.negotiated ? "accept_offer" : "accept";
+    controls += commandButton(accept, payload, ACTION[accept], "") + commandButton("reject_reservation", payload,
+      record.negotiated ? "拒绝还价" : ACTION.reject_reservation);
   }
   if ((buyer && record.status === "PENDING") || ((buyer || seller) && record.status === "CONFIRMED")) {
-    controls += commandButton("cancel", payload, ACTION.cancel, "secondary", record.status === "CONFIRMED");
+    controls += commandButton("cancel", payload, record.negotiated ? "撤回还价" : ACTION.cancel, "secondary", record.status === "CONFIRMED");
   }
   if (buyer && record.status === "CONFIRMED") controls += commandButton("complete", payload, ACTION.complete, "");
+  if (record.conversation_id && (buyer || seller)) controls += link("chat/" + record.conversation_id, "返回聊天");
   const back = seller ? "bookings?scope=sell" : buyer ? "bookings" : "platform-bookings";
   const delivery = record.delivery_visible
     ? pairs([["地点", record.location], ["交付时间", stamp(record.meeting_at)],
       ...(record.status === "PENDING" ? [["卖家确认截止", stamp(record.deadline)]] : [])])
     : button("查看交付信息", "secondary", `type="button" data-delivery="${record.id}"`);
-  const content = `${crumb(back, "返回预约列表")}${heading("预约详情", status(record.status, "booking"))}
+  const content = `${crumb(back, "返回预约列表")}${heading("预约详情", status(record.status, record.negotiated ? "offer" : "booking"))}
     <div class="split"><section class="panel">
       <h2>${esc(record.product_title)}</h2>
       ${pairs([["预约编号", record.id], ["商品编号", record.product_id], ["买家", record.buyer_name],
         ["卖家", record.seller_name], ["约定价格", "¥" + record.price], ["提交时间", stamp(record.created_at)],
-        ["完成时间", stamp(record.completed_at)]])}
+        [record.negotiated ? "成交时间" : "完成时间", stamp(record.completed_at)]])}
       ${record.reason ? message(record.platform_cancelled ? "平台取消" : "处理原因", record.reason, "warn") : ""}
     </section><section class="panel stack"><h2>交付约定</h2>${delivery}<div class="actions">${controls}</div></section></div>`;
   return buyer || seller ? content : desk(true, "platform-bookings", content);
@@ -402,11 +591,11 @@ export function auditView(model, route, admin) {
     <form class="panel filters audit-filters" data-filter="${route.name}">
       ${field("商品编号", input("product_id", p.product_id, 'type="number" min="1"'))}
       ${field("预约编号", input("reservation_id", p.reservation_id, 'type="number" min="1"'))}
-      ${field("对象类型", select("target_kind", KIND, p.target_kind, "全部对象"))}
+      ${selectField("对象类型", "target_kind", KIND, p.target_kind, "全部对象")}
       ${field("对象编号", input("target_id", p.target_id, 'type="number" min="1"'))}
       ${field("操作人编号", input("operator_id", p.operator_id, 'type="number" min="1"'))}
-      ${field("动作", select("action", ACTION, p.action, "全部动作"))}
-      ${field("结果", select("outcome", OUTCOME, p.outcome, "全部结果"))}
+      ${selectField("动作", "action", ACTION, p.action, "全部动作")}
+      ${selectField("结果", "outcome", OUTCOME, p.outcome, "全部结果")}
       ${field("开始日期", input("start", p.start, 'type="date"'))}
       ${field("结束日期", input("end", p.end, 'type="date"'))}
       <div class="actions">${link(route.name, "重置")}${button("查询")}</div>${errorBox}
@@ -450,14 +639,17 @@ export function recoveryView(pending) {
 }
 
 export function commandDialog(command, requireReason, title = ACTION[command.action]) {
+  const deleting = command.action === "delete_conversation";
   return `<form class="form-stack" data-dialog-form>
     <h2 id="dialog-title">${esc(title)}</h2>
+    ${deleting ? '<p>从你的消息列表移除这条会话。收到新消息或新还价后，会话会重新出现。</p>' : ""}
+    ${command.action === "accept_offer" ? '<p>接受后将按最新报价记为成交，商品随即退出集市。</p>' : ""}
     ${command.action === "complete" ? '<label class="check"><input name="received" type="checkbox" required> 我已收到线下交付的实物</label>' : ""}
     ${requireReason || command.action === "cancel"
       ? field("原因", `<textarea name="reason" maxlength="200" ${requireReason ? "required" : ""}></textarea>`) : ""}
     ${errorBox}<div class="actions">
-      ${button("确认", ["ban", "offline", "cancel", "revoke_admin"].includes(command.action) ? "danger" : "")}
-      ${button("返回", "secondary", 'type="button" data-close-dialog')}
+      ${button(deleting ? "确认删除" : "确认", deleting || ["ban", "offline", "cancel", "revoke_admin"].includes(command.action) ? "danger" : "")}
+      ${button("返回", "secondary", deleting ? 'type="button" data-close-dialog autofocus' : 'type="button" data-close-dialog')}
     </div></form>`;
 }
 

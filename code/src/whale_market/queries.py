@@ -25,15 +25,17 @@ ProductScope = Literal["public", "mine", "all"]
 ReservationScope = Literal["buy", "sell", "all"]
 
 PRODUCT_COLUMNS = """
-    p.id, p.seller_id, a.username AS seller_name, p.title, p.description,
+    p.id, p.seller_id, a.username AS seller_name, p.title, p.summary, p.description,
     p.category, p.condition, p.price, p.status, p.version, p.created_at, p.published_at,
-    ARRAY(SELECT image_id FROM product_image pi WHERE pi.product_id = p.id ORDER BY pi.position) AS image_ids,
+    ARRAY(SELECT image_id FROM product_image pi
+        WHERE pi.product_id = p.id AND pi.kind = 'gallery' ORDER BY pi.position) AS image_ids,
     (SELECT count(*) FROM favorite f WHERE f.product_id = p.id) AS followers,
     EXISTS(SELECT 1 FROM favorite f WHERE f.product_id = p.id AND f.account_id = %s) AS is_favorite
 """
 PRODUCT_FROM = "product p JOIN account a ON a.id = p.seller_id"
 BOOKING_COLUMNS = """
-    r.id, r.product_id, r.product_title, r.buyer_id, p.seller_id, buyer.username AS buyer_name,
+    r.id, r.product_id, r.product_title, r.conversation_id, r.conversation_id IS NOT NULL AS negotiated,
+    r.buyer_id, p.seller_id, buyer.username AS buyer_name,
     seller.username AS seller_name, r.price, r.status, r.created_at, r.updated_at, r.completed_at,
     LEAST(r.created_at + INTERVAL '24 hours', r.meeting_at) AS deadline,
     p.status AS product_status, p.version AS product_version, r.reason, r.platform_cancelled
@@ -113,6 +115,20 @@ def read_auth() -> Problem:
     return Problem(401, "login_required", "请登录后继续。")
 
 
+def seller_credit(connection: Connection[DictRow], seller_id: int) -> dict:
+    completed = connection.execute(
+        "SELECT count(*) AS n FROM product WHERE seller_id = %s AND status = 'SOLD'",
+        (seller_id,),
+    ).fetchone()["n"]
+    return {
+        "status": "unrated",
+        "confidence_score": None,
+        "completed_sales": completed,
+        "completion_rate": None,
+        "positive_feedback_rate": None,
+    }
+
+
 class MarketQueries:
     def __init__(self, database_url: str) -> None:
         self.database_url = database_url
@@ -158,9 +174,11 @@ class MarketQueries:
             values.append(str(state))
         if keyword:
             clauses.append(
-                "(strpos(lower(p.title), lower(%s)) > 0 OR strpos(lower(p.description), lower(%s)) > 0)"
+                """(strpos(lower(p.title), lower(%s)) > 0
+                 OR strpos(lower(p.summary), lower(%s)) > 0
+                 OR strpos(lower(p.description), lower(%s)) > 0)"""
             )
-            values.extend((keyword, keyword))
+            values.extend((keyword, keyword, keyword))
         if category:
             clauses.append("p.category = %s")
             values.append(category)
@@ -191,13 +209,16 @@ class MarketQueries:
             is_admin = has_admin_access(connection, actor)
             row = connection.execute(
                 f"""
-                SELECT {PRODUCT_COLUMNS} FROM {PRODUCT_FROM}
+                SELECT {PRODUCT_COLUMNS}, ARRAY(SELECT image_id FROM product_image pi
+                    WHERE pi.product_id = p.id AND pi.kind = 'detail' ORDER BY pi.position) AS detail_image_ids
+                FROM {PRODUCT_FROM}
                 WHERE p.id = %s AND (p.status = 'PUBLISHED' OR p.seller_id = %s OR %s)
                 """,
                 (actor_id(actor), product_id, actor_id(actor), is_admin),
             ).fetchone()
             if row is None:
                 raise missing("商品")
+            row["seller_credit"] = seller_credit(connection, row["seller_id"])
             if row["seller_id"] == actor_id(actor) or is_admin:
                 row["review"] = connection.execute(
                     """
@@ -223,6 +244,36 @@ class MarketQueries:
                     ).fetchone()
                     row["ban_reason"] = ban["reason"] if ban else ""
         return money_strings(row)
+
+    def seller(self, seller_id: int, actor: Account | None, page: int) -> dict:
+        with self.read_connection() as connection:
+            profile = connection.execute(
+                """
+                SELECT id, username FROM account
+                WHERE id = %s AND EXISTS (
+                    SELECT 1 FROM product WHERE seller_id = account.id
+                    AND status IN ('PUBLISHED', 'RESERVED', 'SOLD')
+                )
+                """,
+                (seller_id,),
+            ).fetchone()
+            if profile is None:
+                raise missing("卖家主页")
+            products = page_rows(
+                connection,
+                PRODUCT_COLUMNS,
+                PRODUCT_FROM,
+                ["p.seller_id = %s", "p.status = 'PUBLISHED'"],
+                [seller_id],
+                "p.published_at DESC, p.id",
+                page,
+                (actor_id(actor),),
+            )
+            return {
+                **profile,
+                "credit": seller_credit(connection, seller_id),
+                "products": format_products(products),
+            }
 
     def favorites(self, actor: Account, page: int) -> dict:
         with self.read_connection() as connection:
@@ -301,6 +352,8 @@ class MarketQueries:
         if scope == "all":
             for row in result["items"]:
                 row.pop("deadline")
+                if actor.id not in (row["buyer_id"], row["seller_id"]):
+                    row.pop("conversation_id")
         return format_products(result)
 
     def reservation(
@@ -309,10 +362,12 @@ class MarketQueries:
         with self.read_connection() as connection:
             row = connection.execute(
                 f"""
-                SELECT {BOOKING_COLUMNS}, r.location, r.meeting_at
-                FROM {BOOKING_FROM} WHERE r.id = %s
+                SELECT {BOOKING_COLUMNS}, r.location, r.meeting_at,
+                    CASE WHEN r.buyer_id = %s THEN c.buyer_deleted ELSE c.seller_deleted END AS chat_deleted
+                FROM {BOOKING_FROM} LEFT JOIN conversation c ON c.id = r.conversation_id
+                WHERE r.id = %s
                 """,
-                (booking_id,),
+                (actor.id, booking_id),
             ).fetchone()
             if row is None:
                 raise missing("预约")
@@ -339,6 +394,9 @@ class MarketQueries:
             if not (party or audited_access):
                 for key in ("location", "meeting_at", "deadline"):
                     row.pop(key)
+            chat_deleted = row.pop("chat_deleted")
+            if not party or chat_deleted:
+                row.pop("conversation_id")
             row["delivery_visible"] = party or audited_access
             return money_strings(row)
 

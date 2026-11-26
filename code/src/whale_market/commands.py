@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .domain import (
     CATEGORIES,
     CONDITIONS,
+    PHOTOS_PER_GROUP,
     DeliveryTerms,
     Problem,
     ProductContent,
@@ -28,7 +29,9 @@ class Action(StrEnum):
     REJECT_REVIEW = "reject_review"
     OFFLINE = "offline"
     RESERVE = "reserve"
+    OFFER = "offer"
     ACCEPT = "accept"
+    ACCEPT_OFFER = "accept_offer"
     REJECT_RESERVATION = "reject_reservation"
     CANCEL = "cancel"
     COMPLETE = "complete"
@@ -40,6 +43,7 @@ class Action(StrEnum):
 REVIEW_ACTIONS = {Action.WITHDRAW, Action.APPROVE, Action.REJECT_REVIEW}
 RESERVATION_ACTIONS = {
     Action.ACCEPT,
+    Action.ACCEPT_OFFER,
     Action.REJECT_RESERVATION,
     Action.CANCEL,
     Action.COMPLETE,
@@ -68,14 +72,19 @@ class ProductInput(BaseModel):
     category: str = ""
     condition: str = ""
     price: str | None = None
-    image_ids: list[UUID] = Field(default_factory=list, max_length=5)
+    image_ids: list[UUID] = Field(default_factory=list, max_length=PHOTOS_PER_GROUP)
+    summary: str = ""
+    detail_image_ids: list[UUID] = Field(
+        default_factory=list, max_length=PHOTOS_PER_GROUP
+    )
 
     def to_domain(self) -> ProductContent:
         if self.category and self.category not in CATEGORIES:
             raise Problem(422, "invalid_category", "请选择有效分类。")
         if self.condition and self.condition not in CONDITIONS:
             raise Problem(422, "invalid_condition", "请选择有效成色。")
-        if len(self.image_ids) != len(set(self.image_ids)):
+        photos = self.image_ids + self.detail_image_ids
+        if len(photos) != len(set(photos)):
             raise Problem(422, "duplicate_image", "每张上传图片只能添加一次。")
         return ProductContent(
             title=text_value(self.title, 60),
@@ -84,6 +93,8 @@ class ProductInput(BaseModel):
             condition=self.condition,
             price=money_value(self.price),
             image_ids=tuple(self.image_ids),
+            summary=text_value(self.summary, 160),
+            detail_image_ids=tuple(self.detail_image_ids),
         )
 
 
@@ -114,6 +125,8 @@ class Command(BaseModel):
     delivery: DeliveryInput | None = None
     reason: str = ""
     received: bool | None = None
+    conversation_id: Identifier | None = None
+    offer_price: str | None = None
 
     @model_validator(mode="after")
     def match_action(self) -> Self:
@@ -128,8 +141,10 @@ class Command(BaseModel):
             expected.add("review_id")
         if self.action in RESERVATION_ACTIONS:
             expected.add("reservation_id")
-        if self.action == Action.RESERVE:
+        if self.action in {Action.RESERVE, Action.OFFER}:
             expected.add("delivery")
+        if self.action == Action.OFFER:
+            expected.update(("conversation_id", "offer_price"))
         if self.action == Action.COMPLETE:
             expected.add("received")
         if any(getattr(self, field) is None for field in expected):
@@ -142,6 +157,14 @@ class Command(BaseModel):
     @property
     def digest(self) -> str:
         payload = self.model_dump(mode="json", exclude={"submission_key"})
+        # Preserve the request digests stored before these fields were introduced.
+        for name in ("conversation_id", "offer_price"):
+            if payload[name] is None:
+                del payload[name]
+        if payload["content"] is not None:
+            for name in ("summary", "detail_image_ids"):
+                if not payload["content"][name]:
+                    del payload["content"][name]
         if self.delivery is not None and self.delivery.meeting_at.tzinfo is not None:
             payload["delivery"]["meeting_at"] = self.delivery.meeting_at.astimezone(
                 UTC

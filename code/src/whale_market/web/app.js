@@ -1,16 +1,21 @@
 import {
-  ACTION, auditView, authView, beijingInput, bookingList, bookingView, bookView,
-  commandDialog, editView, failedView, favoritesView, frame, managedProduct, marketView,
-  pathWith, photosView, productList, publicProduct, recoveryView, rolesView, statsView,
+  ACTION, auditView, authView, beijingInput, bookingList, bookingView, bookView, canMakeOffer,
+  chatHistory, chatTerms, chatView, commandDialog, editView, failedView, favoritesView, frame, inboxThreads, inboxView,
+  managedProduct, marketView, pathWith, photosView, productList, publicProduct, recoveryView,
+  rolesView, sellerView, statsView,
 } from "./views.js";
 
 const site = document.getElementById("site");
 const dialog = document.getElementById("action-dialog");
 const toast = document.getElementById("notice");
-const publicPages = new Set(["market", "product", "login", "register"]);
+const publicPages = new Set(["market", "product", "seller", "login", "register"]);
 const adminPages = new Set(["review", "moderation", "platform-bookings", "accounts", "platform-audit", "platform-stats"]);
 const actionsWithReason = new Set(["ban", "mark_violation", "reject_review", "reject_reservation"]);
 const pendingInMemory = new Map();
+const photoGroups = { photos: "images", detail_photos: "detailImages" };
+const messageKeys = new WeakMap();
+const renderedChat = new WeakMap();
+const chatRequests = new WeakMap();
 let actor = null;
 let renderVersion = 0;
 let toastTimer;
@@ -121,6 +126,12 @@ async function loadPage(current) {
       return marketView(await api(pathWith("/products", { ...params, scope: "public" })), actor, current);
     case "product":
       return publicProduct(await api("/products/" + encodeURIComponent(id)), actor, current);
+    case "seller":
+      return sellerView(await api(pathWith("/sellers/" + encodeURIComponent(id), { page: params.page })), actor, current);
+    case "messages":
+      return inboxView(await api(pathWith("/conversations", { page: params.page })), actor, current);
+    case "chat":
+      return chatView(await api(pathWith("/conversations/" + encodeURIComponent(id), { page: params.page })), actor);
     case "favorites":
       return favoritesView(await api(pathWith("/favorites", { page: params.page })), actor, current);
     case "sell":
@@ -182,12 +193,66 @@ async function render(moveFocus = false) {
       actor = null;
       content = authView(false, current.full);
     } else {
-      content = failedView(error.message);
+      content = failedView(error.message, current.name === "chat" ? "messages" : "market");
     }
   }
   if (version !== renderVersion) return;
   site.innerHTML = frame(actor, current, content, Boolean(readPending()));
   if (moveFocus) document.getElementById("main-content").focus();
+  const history = site.querySelector('[data-chat-page="1"] [data-chat-history]');
+  if (history) history.scrollTop = history.scrollHeight;
+}
+
+function updateChatPanel(target, html, fromAction) {
+  if (renderedChat.get(target) === html || (!fromAction && target.contains(document.activeElement))) return;
+  renderedChat.set(target, html);
+  target.innerHTML = html;
+}
+
+async function refreshChat(fromAction = false) {
+  const current = route();
+  const inbox = current.name === "messages";
+  if (!actor || (!inbox && current.name !== "chat")) return;
+  const thread = site.querySelector(inbox ? "[data-inbox]" : "[data-chat-thread]");
+  if (!thread || (!inbox && current.id !== thread.dataset.chatThread)) return;
+  if (!fromAction && (Number(current.params.page) > 1 || document.hidden || dialog.open || chatRequests.has(thread))) return;
+  const request = {};
+  const path = inbox ? "/conversations" : "/conversations/" + current.id;
+  chatRequests.set(thread, request);
+  try {
+    const model = await api(pathWith(path, { page: current.params.page }));
+    if (chatRequests.get(thread) !== request || !thread.isConnected || current.full !== route().full) return;
+    if (inbox) {
+      updateChatPanel(thread, inboxThreads(model, actor, current), false);
+      return;
+    }
+    const history = thread.querySelector("[data-chat-history]");
+    const wasAtEnd = history.scrollHeight - history.scrollTop - history.clientHeight < 48;
+    updateChatPanel(history, chatHistory(model, actor), fromAction);
+    if (wasAtEnd || (fromAction && model.history.page === 1)) history.scrollTop = history.scrollHeight;
+    updateChatPanel(thread.querySelector("[data-chat-terms]"), chatTerms(model, actor), fromAction);
+    const form = thread.querySelector('[data-form="offer"]');
+    if (form) {
+      const allowed = canMakeOffer(model);
+      form.dataset.version = model.product_version;
+      form.dataset.canOffer = String(allowed);
+      form.hidden = !allowed;
+      const submit = form.querySelector("button");
+      submit.disabled = !allowed || form.hasAttribute("aria-busy");
+      submit.textContent = model.latest_offer?.status === "PENDING" ? "修改还价" : "提交还价";
+    }
+  } catch (error) {
+    if (chatRequests.get(thread) !== request || !thread.isConnected || current.full !== route().full) return;
+    if (error.status === 401) {
+      actor = null;
+      void render(true);
+    } else if (error.status === 404 && !inbox) {
+      notify("会话当前不可查看。");
+      go("messages");
+    } else if (fromAction) notify(error.message);
+  } finally {
+    if (chatRequests.get(thread) === request) chatRequests.delete(thread);
+  }
 }
 
 function notify(message) {
@@ -219,12 +284,21 @@ function showError(form, message) {
 function formBusy(form, busy) {
   form.toggleAttribute("aria-busy", busy);
   const submit = form.querySelector('button:not([type]), button[type="submit"]');
-  if (submit) submit.disabled = busy;
+  if (submit) submit.disabled = busy || form.dataset.canOffer === "false";
 }
 
 function commandFinished(action, response) {
   const result = response.operation;
-  notify(response.replayed ? "已恢复原提交结果。" : (ACTION[action] || "操作") + "已保存。");
+  const confirmation = action === "accept_offer" ? "还价已成交。" : (ACTION[action] || "操作") + "已保存。";
+  notify(response.replayed ? "已恢复原提交结果。" : confirmation);
+  if (result.conversation_id && route().name === "chat") {
+    void refreshChat(true);
+    return;
+  }
+  if (result.conversation_id && route().name === "recover") {
+    go("chat/" + result.conversation_id);
+    return;
+  }
   if (action === "reserve") go("booking/" + result.reservation_id);
   else if (action === "draft" || action === "edit") go("manage/" + result.product_id);
   else if (route().name === "recover" && result.reservation_id) go("booking/" + result.reservation_id);
@@ -268,14 +342,43 @@ async function submitForm(form) {
   if (action === "edit") {
     const content = {
       title: fields.title, description: fields.description, category: fields.category,
-      condition: fields.condition, price: fields.price, image_ids: JSON.parse(form.dataset.images),
+      condition: fields.condition, price: fields.price, summary: fields.summary,
+      image_ids: JSON.parse(form.dataset.images), detail_image_ids: JSON.parse(form.dataset.detailImages),
     };
     const command = existing ? { action: "edit", ...basedOnProduct, content } : { action: "draft", content };
     return commandFinished(command.action, await sendCommand(command));
   }
-  if (action === "reserve") {
+  if (action === "message") {
+    const body = fields.body.trim();
+    if (!body) throw new Error("请输入要发送的消息。");
+    const previous = messageKeys.get(form);
+    const submissionKey = previous?.body === body ? previous.submissionKey : crypto.randomUUID();
+    messageKeys.set(form, { body, submissionKey });
+    await api("/conversations/" + form.dataset.conversation + "/messages", {
+      method: "POST", data: { body, submission_key: submissionKey },
+    });
+    messageKeys.delete(form);
+    const composer = form.elements.body;
+    if (composer.value.trim() === body) composer.value = "";
+    if (!form.isConnected) return;
+    form.querySelector("[data-error]").hidden = true;
+    if (Number(route().params.page) > 1) go("chat/" + form.dataset.conversation);
+    else {
+      composer.focus();
+      await refreshChat(true);
+    }
+    return;
+  }
+  if (action === "reserve" || action === "offer") {
     const delivery = { location: fields.location, meeting_at: fields.meeting_at + ":00+08:00" };
-    return commandFinished(action, await sendCommand({ action, ...basedOnProduct, delivery }));
+    const command = { action, ...basedOnProduct, delivery };
+    if (action === "offer") {
+      command.offer_price = fields.offer_price;
+      command.conversation_id = Number(form.dataset.conversation);
+    }
+    const result = await sendCommand(command);
+    form.querySelector("[data-error]").hidden = true;
+    return commandFinished(action, result);
   }
 }
 
@@ -294,20 +397,20 @@ site.addEventListener("submit", async (event) => {
   }
 });
 
-function replacePhotos(form, ids) {
-  form.dataset.images = JSON.stringify(ids);
-  form.querySelector("[data-photos]").innerHTML = photosView(ids);
+function replacePhotos(form, group, ids) {
+  form.dataset[photoGroups[group]] = JSON.stringify(ids);
+  form.querySelector(`[data-photos="${group}"]`).innerHTML = photosView(ids);
 }
 
 site.addEventListener("change", async (event) => {
-  const input = event.target.closest('input[type="file"][name="photos"]');
-  if (!input || !input.files.length) return;
+  const input = event.target.closest('input[type="file"]');
+  if (!input || !photoGroups[input.name] || !input.files.length) return;
   const form = input.form;
-  if (form.hasAttribute("aria-busy")) return;
-  const previous = JSON.parse(form.dataset.images);
   const files = Array.from(input.files);
   input.value = "";
-  if (previous.length + files.length > 5) return showError(form, "最多添加 5 张图片。");
+  if (form.hasAttribute("aria-busy")) return;
+  const previous = JSON.parse(form.dataset[photoGroups[input.name]]);
+  if (previous.length + files.length > 5) return showError(form, "每组最多添加 5 张图片。");
   formBusy(form, true);
   input.disabled = true;
   try {
@@ -317,7 +420,7 @@ site.addEventListener("change", async (event) => {
       }
       const image = await api("/images", { method: "POST", file });
       previous.push(image.id);
-      replacePhotos(form, previous);
+      replacePhotos(form, input.name, previous);
     }
     form.querySelector("[data-error]").hidden = true;
   } catch (error) {
@@ -328,9 +431,9 @@ site.addEventListener("change", async (event) => {
   }
 });
 
-function showDialog(command, requiredReason = false) {
+function showDialog(command, requiredReason = false, title) {
   openAction = command;
-  dialog.innerHTML = commandDialog(command, requiredReason || actionsWithReason.has(command.action));
+  dialog.innerHTML = commandDialog(command, requiredReason || actionsWithReason.has(command.action), title);
   dialog.showModal();
 }
 
@@ -351,7 +454,13 @@ dialog.addEventListener("submit", async (event) => {
   const command = { ...openAction };
   formBusy(form, true);
   try {
-    if (command.action === "grant_admin" || command.action === "revoke_admin") {
+    if (command.action === "delete_conversation") {
+      const current = route().full;
+      await api("/conversations/" + command.conversationId, { method: "DELETE" });
+      if (dialog.contains(form)) dialog.close();
+      notify("会话已删除。");
+      if (route().full === current) go("messages");
+    } else if (command.action === "grant_admin" || command.action === "revoke_admin") {
       await api("/admin/accounts/" + command.accountId + "/role", {
         method: "PUT", data: { is_admin: command.action === "grant_admin" },
       });
@@ -374,36 +483,48 @@ dialog.addEventListener("submit", async (event) => {
   }
 });
 
+function changeGalleryPhoto(control) {
+  const gallery = control.closest("[data-gallery]");
+  const ids = JSON.parse(gallery.dataset.gallery);
+  const index = "galleryIndex" in control.dataset ? Number(control.dataset.galleryIndex)
+    : (Number(gallery.dataset.currentPhoto) + Number(control.dataset.galleryStep) + ids.length) % ids.length;
+  gallery.dataset.currentPhoto = index;
+  const image = gallery.querySelector("[data-main-photo] img");
+  image.src = "/api/images/" + encodeURIComponent(ids[index]);
+  image.alt = gallery.dataset.galleryTitle + " · 第 " + (index + 1) + " 张";
+  gallery.querySelector("[data-gallery-count]").textContent = `${index + 1} / ${ids.length}`;
+  for (const thumb of gallery.querySelectorAll("[data-gallery-index]")) {
+    thumb.setAttribute("aria-pressed", String(Number(thumb.dataset.galleryIndex) === index));
+  }
+}
+
 site.addEventListener("click", async (event) => {
   const element = event.target.closest("button");
   if (!element || element.disabled) return;
   const data = element.dataset;
-  if (data.command) return showDialog(JSON.parse(data.command), "requiresReason" in data);
+  if (data.command) return showDialog(JSON.parse(data.command), "requiresReason" in data, element.textContent.trim());
   if (data.role) {
     return showDialog({ action: data.grant === "true" ? "grant_admin" : "revoke_admin", accountId: data.role });
   }
   if (data.removePhoto) {
     const form = element.closest("form");
     if (form.hasAttribute("aria-busy")) return;
-    const images = JSON.parse(form.dataset.images).filter((id) => id !== data.removePhoto);
-    replacePhotos(form, images);
-    form.querySelector('input[name="photos"]').focus();
+    const group = element.closest("[data-photos]").dataset.photos;
+    const images = JSON.parse(form.dataset[photoGroups[group]]).filter((id) => id !== data.removePhoto);
+    replacePhotos(form, group, images);
+    form.elements[group].focus();
     return;
   }
-  if (data.photo) {
-    const main = document.querySelector("[data-main-photo] img");
-    main.src = "/api/images/" + encodeURIComponent(data.photo);
-    for (const thumb of site.querySelectorAll("[data-photo]")) {
-      thumb.setAttribute("aria-pressed", String(thumb === element));
-    }
-    return;
-  }
+  if ("galleryStep" in data || "galleryIndex" in data) return changeGalleryPhoto(element);
   element.disabled = true;
   try {
     if ("logout" in data) {
       await api("/auth/logout", { method: "POST" });
       actor = null;
       go("market");
+    } else if (data.contact) {
+      const thread = await api("/conversations", { method: "POST", data: { product_id: Number(data.contact) } });
+      if (element.isConnected) go("chat/" + thread.id);
     } else if (data.favorite) {
       if (!actor) return go(pathWith("login", { next: route().full }));
       const saved = element.getAttribute("aria-pressed") === "true";
@@ -443,6 +564,7 @@ window.addEventListener("hashchange", () => {
   if (dialog.open) dialog.close();
   void render(true);
 });
+setInterval(() => { void refreshChat(); }, 4000);
 
 try {
   actor = await api("/auth/me");

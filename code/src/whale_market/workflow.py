@@ -27,10 +27,11 @@ from .domain import (
     changed_state,
     forbidden,
     missing,
+    money_value,
     text_value,
     utc_now,
 )
-from .store import AuditEntry, MarketStore, write_audit
+from .store import AuditEntry, MarketStore, restore_conversation, write_audit
 
 LOGGER = logging.getLogger(__name__)
 
@@ -113,7 +114,7 @@ class Change:
         return self.review.id if self.review else None
 
     def public_state(self) -> dict:
-        return {
+        state = {
             "product_id": self.product_id,
             "product_status": self.product.status if self.product else None,
             "version": self.product.version if self.product else None,
@@ -122,6 +123,9 @@ class Change:
             "review_id": self.review_id,
             "review_status": self.review.status if self.review else None,
         }
+        if self.reservation and self.reservation.conversation_id is not None:
+            state["conversation_id"] = self.reservation.conversation_id
+        return state
 
     def audit_state(self) -> str | None:
         records = (self.product, self.reservation, self.review)
@@ -185,7 +189,14 @@ class ProductWorkflow:
                 active = (
                     store.active_reservation(product.id)
                     if product is not None
-                    and command.action in {Action.RESERVE, Action.ACCEPT, Action.BAN}
+                    and command.action
+                    in {
+                        Action.RESERVE,
+                        Action.OFFER,
+                        Action.ACCEPT,
+                        Action.ACCEPT_OFFER,
+                        Action.BAN,
+                    }
                     else None
                 )
                 if self._needs_expiry(command, active, now):
@@ -194,6 +205,12 @@ class ProductWorkflow:
                 if command.action == Action.BAN:
                     change.reservation = active
                     change.review = store.pending_review(product.id)
+                if (
+                    command.action == Action.OFFER
+                    and active is not None
+                    and active.conversation_id == command.conversation_id
+                ):
+                    change.reservation = active
 
                 before = change.audit_state()
                 try:
@@ -217,7 +234,10 @@ class ProductWorkflow:
                     )
                 else:
                     status = (
-                        201 if command.action in {Action.DRAFT, Action.RESERVE} else 200
+                        201
+                        if command.action
+                        in {Action.DRAFT, Action.RESERVE, Action.OFFER}
+                        else 200
                     )
                     outcome = self._success(change, status)
                     self._save_result(
@@ -266,11 +286,22 @@ class ProductWorkflow:
             self._check_admin(store, actor)
         if command.action in SELLER_ACTIONS and product.seller_id != actor.id:
             raise forbidden()
-        if command.action == Action.RESERVE:
+        if command.action in {Action.RESERVE, Action.OFFER}:
             if product.seller_id == actor.id:
                 raise forbidden()
             if product.published_at is None:
                 raise missing("商品")
+        if command.action == Action.OFFER:
+            conversation = store.connection.execute(
+                """
+                SELECT id FROM conversation
+                WHERE id = %s AND product_id = %s AND buyer_id = %s AND NOT buyer_deleted
+                FOR UPDATE
+                """,
+                (command.conversation_id, product.id, actor.id),
+            ).fetchone()
+            if not conversation:
+                raise missing("会话")
 
         reservation = None
         if command.action in RESERVATION_ACTIONS:
@@ -282,12 +313,23 @@ class ProductWorkflow:
             if command.action == Action.COMPLETE and not buyer:
                 raise forbidden()
             if (
-                command.action in {Action.ACCEPT, Action.REJECT_RESERVATION}
+                command.action
+                in {Action.ACCEPT, Action.ACCEPT_OFFER, Action.REJECT_RESERVATION}
                 and not seller
             ):
                 raise forbidden()
             if command.action == Action.CANCEL and not (seller or buyer):
                 raise forbidden()
+            if (
+                command.action == Action.ACCEPT
+                and reservation.conversation_id is not None
+            ):
+                raise changed_state("请使用接受还价操作确认这笔报价。")
+            if (
+                command.action == Action.ACCEPT_OFFER
+                and reservation.conversation_id is None
+            ):
+                raise changed_state("这笔预约没有关联还价。")
 
         review = (
             store.review(command.review_id) if command.review_id is not None else None
@@ -302,14 +344,15 @@ class ProductWorkflow:
     ) -> bool:
         if active is None or not active.is_due(now):
             return False
-        return command.action == Action.RESERVE or (
-            command.action == Action.ACCEPT and active.id == command.reservation_id
+        return command.action in {Action.RESERVE, Action.OFFER} or (
+            command.action in {Action.ACCEPT, Action.ACCEPT_OFFER}
+            and active.id == command.reservation_id
         )
 
     @staticmethod
     def _check_version(command: Command, change: Change) -> None:
         if (
-            command.action == Action.ACCEPT
+            command.action in {Action.ACCEPT, Action.ACCEPT_OFFER}
             and change.reservation.status == ReservationStatus.EXPIRED
         ):
             raise Problem(
@@ -317,7 +360,7 @@ class ProductWorkflow:
             )
         if change.product is not None and command.version != change.product.version:
             if (
-                command.action == Action.RESERVE
+                command.action in {Action.RESERVE, Action.OFFER}
                 and change.product.status == ProductStatus.RESERVED
             ):
                 raise Problem(
@@ -369,8 +412,30 @@ class ProductWorkflow:
                 change.reservation = product.create_reservation(
                     actor_id, command.delivery.to_domain(), now
                 )
+            case Action.OFFER:
+                price = money_value(command.offer_price)
+                if price is None:
+                    raise Problem(422, "invalid_price", "请填写还价金额。")
+                if current_reservation is not None:
+                    product.cancel_reservation(
+                        current_reservation,
+                        actor_id,
+                        now,
+                        "买家已提交新还价。",
+                    )
+                    store.save_reservation(current_reservation)
+                change.reservation = product.create_reservation(
+                    actor_id,
+                    command.delivery.to_domain(),
+                    now,
+                    offer_price=price,
+                    conversation_id=command.conversation_id,
+                )
+                restore_conversation(store.connection, command.conversation_id)
             case Action.ACCEPT:
                 product.accept_reservation(current_reservation, now)
+            case Action.ACCEPT_OFFER:
+                product.accept_offer(current_reservation, now)
             case Action.REJECT_RESERVATION:
                 product.reject_reservation(current_reservation, now, reason)
             case Action.CANCEL:

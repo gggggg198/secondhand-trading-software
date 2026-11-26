@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
 from .accounts import Account, Accounts
+from .chat import Conversations
 from .commands import Command, Identifier
 from .domain import IMAGE_LIMIT, Problem, ProductStatus, ReservationStatus
 from .images import FORMATS, get_upload, save_upload
@@ -28,11 +29,25 @@ class RoleUpdate(BaseModel):
     is_admin: bool
 
 
+class ContactInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    product_id: Identifier
+
+
+class MessageInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    submission_key: UUID
+    body: str
+
+
 def market_routes(
     database_url: str, accounts: Accounts, workflow: ProductWorkflow
 ) -> APIRouter:
     router = APIRouter(prefix="/api")
     queries = MarketQueries(database_url)
+    chats = Conversations(database_url)
 
     def find_actor(token: SessionToken = None) -> Account | None:
         return accounts.current(token)
@@ -63,6 +78,33 @@ def market_routes(
     @router.get("/products/{product_id}")
     def product(product_id: Identifier, actor: Visitor) -> dict:
         return queries.product(product_id, actor)
+
+    @router.get("/sellers/{seller_id}")
+    def seller(seller_id: Identifier, actor: Visitor, page: Page = 1) -> dict:
+        return queries.seller(seller_id, actor, page)
+
+    @router.get("/conversations")
+    def inbox(actor: Actor, page: Page = 1) -> dict:
+        return chats.inbox(actor, page)
+
+    @router.post("/conversations")
+    def contact(contact: ContactInput, actor: Actor) -> dict:
+        return chats.start(actor, contact.product_id)
+
+    @router.get("/conversations/{conversation_id}")
+    def conversation(conversation_id: Identifier, actor: Actor, page: Page = 1) -> dict:
+        return chats.thread(actor, conversation_id, page)
+
+    @router.delete("/conversations/{conversation_id}", status_code=204)
+    def delete_conversation(conversation_id: Identifier, actor: Actor) -> Response:
+        chats.delete(actor, conversation_id)
+        return Response(status_code=204)
+
+    @router.post("/conversations/{conversation_id}/messages", status_code=201)
+    def chat_message(
+        conversation_id: Identifier, message: MessageInput, actor: Actor
+    ) -> dict:
+        return chats.send(actor, conversation_id, message.submission_key, message.body)
 
     @router.post("/commands")
     def execute(command: Command, actor: Actor) -> JSONResponse:

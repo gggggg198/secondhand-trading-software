@@ -12,12 +12,14 @@ from .accounts import Accounts, AdminAlreadyInitialized, Credentials, UsernameTa
 from .api import create_app
 from .config import ConfigError, Settings
 from .db import MigrationError, apply_migrations
+from .demo import seed_catalog
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="whale-market")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("migrate", help="应用数据库迁移")
+    commands.add_parser("seed-demo", help="向当前数据库一次性导入带图模拟商品")
     administrator = commands.add_parser("init-admin", help="初始化首名管理员")
     administrator.add_argument("username")
     serve = commands.add_parser("serve", help="启动本机 HTTP 或配置证书后的 HTTPS 服务")
@@ -35,6 +37,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "已应用迁移 " + ", ".join(applied)
                 if applied
                 else "数据库迁移已到最新版本。"
+            )
+        elif args.command == "seed-demo":
+            count = seed_catalog(settings.database_url)
+            print(
+                f"已导入 {count} 件模拟商品。"
+                if count
+                else "此数据库已导入过模拟商品。"
             )
         elif args.command == "init-admin":
             password = getpass("管理员密码  ")

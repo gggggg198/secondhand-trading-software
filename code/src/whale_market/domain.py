@@ -10,6 +10,7 @@ from uuid import UUID
 CATEGORIES = ("书籍", "电子产品", "生活用品", "运动用品", "其他")
 CONDITIONS = ("全新", "九成新", "八成新", "七成新", "有明显使用痕迹")
 IMAGE_LIMIT = 5 * 1024 * 1024
+PHOTOS_PER_GROUP = 5
 
 
 class Problem(Exception):
@@ -126,6 +127,8 @@ class ProductContent:
     condition: str = ""
     price: Decimal | None = None
     image_ids: tuple[UUID, ...] = ()
+    summary: str = ""
+    detail_image_ids: tuple[UUID, ...] = ()
 
     def validate_submission(self) -> None:
         if not all(
@@ -136,7 +139,7 @@ class ProductContent:
             )
 
     def snapshot(self) -> dict:
-        return {
+        content = {
             "title": self.title,
             "description": self.description,
             "category": self.category,
@@ -144,6 +147,14 @@ class ProductContent:
             "price": str(self.price) if self.price is not None else None,
             "image_ids": [str(image_id) for image_id in self.image_ids],
         }
+        # Empty additions keep previously approved snapshots and their digests valid.
+        if self.summary:
+            content["summary"] = self.summary
+        if self.detail_image_ids:
+            content["detail_image_ids"] = [
+                str(image_id) for image_id in self.detail_image_ids
+            ]
+        return content
 
     @property
     def digest(self) -> str:
@@ -202,6 +213,7 @@ class Reservation:
     completed_at: datetime | None = None
     reason: str = ""
     platform_cancelled: bool = False
+    conversation_id: int | None = None
 
     @property
     def deadline(self) -> datetime:
@@ -285,7 +297,13 @@ class Product:
         self.status = ProductStatus.OFFLINE
 
     def create_reservation(
-        self, buyer_id: int, terms: DeliveryTerms, now: datetime
+        self,
+        buyer_id: int,
+        terms: DeliveryTerms,
+        now: datetime,
+        *,
+        offer_price: Decimal | None = None,
+        conversation_id: int | None = None,
     ) -> Reservation:
         if buyer_id == self.seller_id:
             raise forbidden()
@@ -295,10 +313,19 @@ class Product:
             )
         if self.status != ProductStatus.PUBLISHED:
             raise changed_state("商品当前不可预约，请刷新集市。")
+        if offer_price is not None and offer_price > self.content.price:
+            raise Problem(422, "offer_above_price", "还价金额不能高于挂牌价。")
         terms.validate(now)
         self.status = ProductStatus.RESERVED
         return Reservation(
-            self.id, buyer_id, self.content.title, self.content.price, terms, now, now
+            self.id,
+            buyer_id,
+            self.content.title,
+            self.content.price if offer_price is None else offer_price,
+            terms,
+            now,
+            now,
+            conversation_id=conversation_id,
         )
 
     def _require_active(self, reservation: Reservation) -> None:
@@ -366,6 +393,13 @@ class Product:
             raise changed_state("待卖家接受后才能确认交付。")
         if not received:
             raise Problem(422, "receipt_required", "请在实际收到物品后勾选确认并提交。")
+        self._mark_sold(reservation, now)
+
+    def accept_offer(self, reservation: Reservation, now: datetime) -> None:
+        self.accept_reservation(reservation, now)
+        self._mark_sold(reservation, now)
+
+    def _mark_sold(self, reservation: Reservation, now: datetime) -> None:
         reservation.transition(ReservationStatus.COMPLETED, now)
         reservation.completed_at = now
         self.status = ProductStatus.SOLD

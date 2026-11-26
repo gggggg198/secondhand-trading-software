@@ -36,6 +36,8 @@ def test_migrations_are_repeatable(empty_database_url):
         assert apply_migrations(empty_database_url) == [
             "001_accounts.sql",
             "002_marketplace.sql",
+            "003_product_details_and_chat.sql",
+            "004_conversation_deletion.sql",
         ]
         assert apply_migrations(empty_database_url) == []
         assert client.get("/api/health").json() == {"status": "ok"}

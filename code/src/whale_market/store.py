@@ -56,6 +56,16 @@ def write_audit(connection: Connection[DictRow], entry: AuditEntry) -> None:
     )
 
 
+def restore_conversation(connection: Connection[DictRow], conversation_id: int) -> None:
+    connection.execute(
+        """
+        UPDATE conversation SET buyer_deleted = FALSE, seller_deleted = FALSE
+        WHERE id = %s AND (buyer_deleted OR seller_deleted)
+        """,
+        (conversation_id,),
+    )
+
+
 class MarketStore:
     def __init__(self, connection: Connection[DictRow]) -> None:
         self.connection = connection
@@ -71,9 +81,12 @@ class MarketStore:
             return None
         row = self.connection.execute(
             """
-            SELECT p.*, ARRAY(
-                SELECT image_id FROM product_image pi WHERE pi.product_id = p.id ORDER BY pi.position
-            ) AS image_ids FROM product p WHERE id = %s
+            SELECT p.*,
+                ARRAY(SELECT image_id FROM product_image pi
+                    WHERE pi.product_id = p.id AND pi.kind = 'gallery' ORDER BY pi.position) AS image_ids,
+                ARRAY(SELECT image_id FROM product_image pi
+                    WHERE pi.product_id = p.id AND pi.kind = 'detail' ORDER BY pi.position) AS detail_image_ids
+            FROM product p WHERE id = %s
             """,
             (product_id,),
         ).fetchone()
@@ -94,11 +107,13 @@ class MarketStore:
                 row["condition"],
                 row["price"],
                 tuple(row["image_ids"]),
+                row["summary"],
+                tuple(row["detail_image_ids"]),
             ),
         )
 
     def verify_owned_images(self, product: Product) -> None:
-        image_ids = product.content.image_ids
+        image_ids = product.content.image_ids + product.content.detail_image_ids
         if not image_ids:
             return
         row = self.connection.execute(
@@ -112,8 +127,8 @@ class MarketStore:
         content = product.content
         row = self.connection.execute(
             """
-            INSERT INTO product (seller_id, title, description, category, condition, price, status, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
+            INSERT INTO product (seller_id, title, description, category, condition, price, status, created_at, summary)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
             """,
             (
                 product.seller_id,
@@ -124,6 +139,7 @@ class MarketStore:
                 content.price,
                 product.status,
                 product.created_at,
+                content.summary,
             ),
         ).fetchone()
         product.id = row["id"]
@@ -134,7 +150,7 @@ class MarketStore:
         self.connection.execute(
             """
             UPDATE product SET title = %s, description = %s, category = %s, condition = %s,
-                price = %s, status = %s, version = %s, published_at = %s, approved_digest = %s
+                price = %s, status = %s, version = %s, published_at = %s, approved_digest = %s, summary = %s
             WHERE id = %s
             """,
             (
@@ -147,6 +163,7 @@ class MarketStore:
                 product.version,
                 product.published_at,
                 product.approved_digest,
+                content.summary,
                 product.id,
             ),
         )
@@ -157,13 +174,18 @@ class MarketStore:
         self.connection.execute(
             "DELETE FROM product_image WHERE product_id = %s", (product.id,)
         )
-        if product.content.image_ids:
+        links = [
+            (product.id, kind, image_id, position)
+            for kind, ids in (
+                ("gallery", product.content.image_ids),
+                ("detail", product.content.detail_image_ids),
+            )
+            for position, image_id in enumerate(ids, 1)
+        ]
+        if links:
             self.connection.cursor().executemany(
-                "INSERT INTO product_image (product_id, image_id, position) VALUES (%s, %s, %s)",
-                [
-                    (product.id, image_id, i)
-                    for i, image_id in enumerate(product.content.image_ids, 1)
-                ],
+                "INSERT INTO product_image (product_id, kind, image_id, position) VALUES (%s, %s, %s, %s)",
+                links,
             )
 
     def reservation(self, reservation_id: int) -> Reservation | None:
@@ -194,6 +216,7 @@ class MarketStore:
             status=ReservationStatus(row["status"]),
             reason=row["reason"],
             platform_cancelled=row["platform_cancelled"],
+            conversation_id=row["conversation_id"],
         )
 
     def save_reservation(self, reservation: Reservation) -> None:
@@ -201,8 +224,8 @@ class MarketStore:
             row = self.connection.execute(
                 """
                 INSERT INTO reservation (product_id, buyer_id, product_title, price, location,
-                    meeting_at, created_at, updated_at, status)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
+                    meeting_at, created_at, updated_at, status, conversation_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
                 """,
                 (
                     reservation.product_id,
@@ -214,6 +237,7 @@ class MarketStore:
                     reservation.created_at,
                     reservation.updated_at,
                     reservation.status,
+                    reservation.conversation_id,
                 ),
             ).fetchone()
             reservation.id = row["id"]
