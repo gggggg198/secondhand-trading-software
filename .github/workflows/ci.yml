@@ -1,4 +1,5 @@
 name: Whale Market CI
+run-name: Whale Market CI · ${{ github.event_name }} · ${{ github.ref_name }}
 # 每次推送和拉取请求都运行整个测试目录
 on: [push, pull_request]
 permissions:
@@ -10,8 +11,8 @@ jobs:
     env:
       WHALE_TEST_DATABASE_URL: postgresql://postgres:ci@127.0.0.1:5432/postgres
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
       # 从课程仓库或单独解压的 project 运行，使用相同的锁文件
