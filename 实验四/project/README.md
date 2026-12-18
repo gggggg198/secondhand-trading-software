@@ -1,13 +1,51 @@
-# 小蓝鲸二手集市
+# 小蓝鲸二手集市 · 实验四
 
-Python 3.13、FastAPI 和 PostgreSQL 实现的校园二手交易应用。浏览器界面与服务端 API 同源。商品、收藏、预约、审核、统计和审计均从数据库读取。
+实验四在实验三的校园二手交易系统上检查预约流程，修复了面交时间换算溢出、地点长度缺少上限、过期任务计数不准确三个问题。后端使用 Python 3.13、FastAPI 和 PostgreSQL。
+
+以下 PowerShell 命令都在含有 `pyproject.toml` 的项目目录中执行。从仓库根目录进入 `实验四/project/`，从课程提交包解压后的根目录进入 `project/`。
+
+## 运行实验四测试
+
+### 单元测试
+
+安装 Python 3.13 和 uv 后，可以直接运行 [18 项面交约定测试](tests/test_delivery.py)。这些用例检查地点长度、未来 30 天的时间边界、时区换算与命令摘要，无需启动数据库或网页服务。
+
+```powershell
+uv sync --locked
+uv run --locked pytest -q tests/test_delivery.py
+```
+
+### 集成测试与完整回归
+
+准备独立的 PostgreSQL 测试库，测试账号需有创建 schema 的权限。将下面的示例连接串换成实际测试库地址。每个使用测试库的用例都会创建并清理自己的 schema。
+
+```powershell
+$env:WHALE_TEST_DATABASE_URL = 'postgresql://whale_test@127.0.0.1:5432/whale_test'
+uv run --locked pytest -v tests/test_delivery_flow.py
+uv run --locked pytest -ra
+```
+
+[两项集成测试](tests/test_delivery_flow.py) 分别验证非法预约被拒绝后能否正常预约并完成交付，以及过期任务是否只统计实际释放的预约。完整回归包含这两项、18 项单元测试和原有的 62 项测试，预期为 **82 passed**。
+
+如果输出中出现 `SKIPPED`，先检查当前终端是否设置了 `WHALE_TEST_DATABASE_URL`。应用使用的 `WHALE_DATABASE_URL` 不会自动用于测试。百人并发预约用例需要足够的数据库连接，CI 将 `max_connections` 设为 160。
+
+### 持续集成与分析材料
+
+仓库根目录的 [CI 工作流](https://github.com/gggggg198/secondhand-trading-software/blob/lab4/.github/workflows/ci.yml) 在推送和拉取请求时触发。它在 Ubuntu 上安装锁定依赖，等待 PostgreSQL 17 就绪后运行完整回归。可在 [GitHub Actions](https://github.com/gggggg198/secondhand-trading-software/actions?query=branch%3Alab4) 查看每次运行结果。
+
+课程提交包另附 `test/README.md`，说明如何复现覆盖率统计、静态分析、形式化验证和模糊测试。各工具的检测记录在 `analyze/` 下。
 
 ## 本地运行
 
-准备 Python 3.13、`uv` 和 PostgreSQL。为应用建立专用数据库，并为连接账号授予该数据库的建表权限。在 `code/` 目录复制 `.env.example` 为 `.env`，填写 `WHALE_DATABASE_URL`。连接串内的用户名和密码如含保留字符，应进行 URL 编码。
+为应用建立独立于测试库的 PostgreSQL 数据库，并给连接账号授予建表权限。首次运行时，在项目目录中复制配置模板。
 
 ```powershell
 Copy-Item .env.example .env
+```
+
+在 `.env` 中填写 `WHALE_DATABASE_URL`。用户名和密码中的保留字符需要进行 URL 编码。保存后执行以下命令。
+
+```powershell
 uv sync --locked
 uv run --locked --env-file .env whale-market migrate
 uv run --locked --env-file .env whale-market init-admin market_admin
@@ -41,10 +79,9 @@ uv run --locked ruff format --check .
 uv run --locked python -m compileall -q src
 node --check src/whale_market/web/app.js
 node --check src/whale_market/web/views.js
-uv run --locked pytest -ra
 uv build
 ```
 
-Node.js 用于 JavaScript 语法检查。`uv build` 在 `dist/` 生成源码包与 wheel，wheel 包含迁移和网页静态资源。在测试终端设置 `WHALE_TEST_DATABASE_URL` 后运行 Pytest，测试账号须有建 schema 权限。测试创建并清理隔离 schema。缺少连接串时数据库用例会跳过。
+Node.js 用于 JavaScript 语法检查。`uv build` 在 `dist/` 生成源码包与 wheel，wheel 包含迁移和网页静态资源。
 
-公开查询压测也使用测试库，运行 `uv run --locked python tests/benchmark_catalog.py --output catalog-1000.jsonl` 可保存 1,000 条正式采样。按课程要求复测时，将应用、PostgreSQL 和客户端放在同一四核环境并记录内存限制。100 买家测试需要允许服务建立足够的 PostgreSQL 测试连接。
+公开查询压测也使用测试库。运行 `uv run --locked python tests/benchmark_catalog.py --output catalog-1000.jsonl` 可保存 1,000 条正式采样。复测实验三的性能指标时，将应用、PostgreSQL 和客户端放在同一四核环境并记录内存限制。
